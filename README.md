@@ -1,38 +1,42 @@
-# cat2 — Intelligent Auto-Detecting Codepage Converter & Terminal Viewer
+# cat2, Intelligent Auto-Detecting Codepage Converter & Terminal Viewer
 
-`cat2` is a high-performance stream and file processor designed for cross-platform z/OS and Unix development. It automatically detects and converts mixed ASCII, EBCDIC (IBM-1047), and double-converted text streams into clean, human-readable terminal output.
+`cat2` is a stream and file processor for cross-platform z/OS and Unix work. It
+detects and converts mixed ASCII, EBCDIC (IBM-1047), UTF-8 and double-converted
+text into clean, readable terminal output.
 
 ## Features
 
-- **Multi-Candidate Sliding Window**: Evaluates candidate conversions in parallel (ASCII, EBCDIC-1047, UTF-8, double-converted ASCII/EBCDIC, fallback).
-- **UTF-8 Aware**: Accurately recognizes multi-byte UTF-8 sequences without treating high bytes as invalid.
-- **Dynamic Character Quality Scoring**: Breaks ties on ambiguous short lines using character preference weights (alphanumeric > whitespace > punctuation > control).
-- **Flexible Codepage Output**: Output in ASCII (`-a`, default on Linux/macOS) or EBCDIC (`-e`, default on z/OS).
-- **Streaming & Multi-file Support**: Reads standard input or any number of files with `-` for stdin interleaving.
-- **Built-in Model Context Protocol (MCP) Server**: Provides `cat2-mcp` for direct integration into AI agents and developer harnesses.
+- Multi-candidate sliding window: ASCII, IBM-1047 EBCDIC, UTF-8, double-converted
+  ASCII (`a2e` twice) and double-converted EBCDIC (`e2a` twice), plus a binary
+  fallback.
+- UTF-8 aware, including sequences split by the window edge.
+- Character quality scoring breaks ties: alphanumeric beats whitespace beats
+  punctuation, and control bytes end a candidate's readable prefix.
+- Line at a time: once a codepage is chosen for a line, the whole line keeps it,
+  so one odd byte cannot flip the rest of the line to another table.
+- Byte replacement: a byte the chosen codepage cannot represent becomes `.` and
+  the line continues. ANSI escape sequences pass through unchanged.
+- Output in ASCII (`-a`, the default) or EBCDIC (`-e`).
+- Reads standard input or any number of files, with `-` for stdin.
+- Built-in Model Context Protocol server, `cat2-mcp`.
 
 ## Building
 
 ```bash
 cd cat2
 make
+make test          # unit tests, then the cat2-mcp protocol tests
+make install       # to $(PREFIX)/bin, default ~/local
 ```
 
-To run tests:
-```bash
-make test
-```
+`make test` runs `test_runner` and then `test_mcp.py` when `python3` is
+available.
 
 ## Version
 
-`cat2` version `2.0.0`.
+`cat2` version `2.1.0`. Run `cat2 --version` to print it.
 
-To display version:
-```bash
-cat2 --version
-```
-
-## CLI Usage
+## CLI usage
 
 ```bash
 # View a file with automatic encoding detection
@@ -44,25 +48,55 @@ ssh user@zos 'cat /path/to/build.log' | cat2
 # Force ASCII output
 cat2 -a build.log
 
-# Force EBCDIC output (e.g. when redirecting on z/OS)
+# Force EBCDIC output, for example when redirecting on z/OS
 cat2 -e build.log
 
-# Save raw input to a separate file while viewing
-cat2 -o raw.bin mixed_input.txt
+# Report the encoding breakdown instead of the text
+cat2 -d build.log
+
+# Send output to standard error and keep the raw input
+cat2 -2 -o raw.bin mixed_input.txt
 ```
 
-## MCP Server Integration
+Options:
 
-`cat2-mcp` runs over stdio (JSON-RPC 2.0).
+| Flag | Meaning |
+|---|---|
+| `-a` | ASCII output (default) |
+| `-e` | EBCDIC (IBM-1047) output |
+| `-2` | Write converted output to file descriptor 2 |
+| `-d`, `--detect` | Print the encoding breakdown instead of the text |
+| `-o <file>` | Append the raw, unconverted input to `<file>` |
+| `-h`, `--help` | Usage |
+| `-v`, `--version` | Version |
 
-### Tools Exposed
+## What the output guarantees
 
-- `cat2_read`: Read a file and return decoded text with encoding breakdown.
-- `cat2_detect`: Analyze a file and report detected encoding metrics (ASCII, EBCDIC, UTF-8, binary).
-- `cat2_convert`: Convert text/data between ASCII, EBCDIC, and auto-detected modes.
-- `cat2_help`: Display usage and technical details.
+- The converted stream contains no NUL bytes and no C0 controls other than tab,
+  newline, carriage return and ESC.
+- Bytes the detected codepage cannot show become `.`. They do not end the line
+  and they do not change the codepage for the rest of the line.
+- Accented and national characters that have no ASCII form show as `.`. cat2
+  prints ASCII, not Latin-1 or UTF-8, for converted EBCDIC text.
 
-### Registration in `.bob/mcp.json`
+## MCP server
+
+`cat2-mcp` runs over stdio as newline-delimited JSON-RPC 2.0.
+
+Tools:
+
+- `cat2_read` (`path`, `max_bytes`): read and auto-decode a file. The default
+  limit is 65536 bytes, the maximum is 16777216. The header reports how many
+  bytes were read and whether the file was truncated.
+- `cat2_detect` (`path`): report the encoding distribution.
+- `cat2_convert` (`text`, `target`, `input_format`, `output_format`): convert
+  in-memory input. `input_format` is `text` (default) or `hex`, so raw EBCDIC
+  bytes can be supplied as `C88593939615` or `C8 85 93 93 96 15`. `target` is
+  `ascii` (default) or `ebcdic`. Results that are not valid UTF-8, such as
+  EBCDIC output, come back as hex.
+- `cat2_help`: usage summary.
+
+Register it in `.bob/mcp.json`:
 
 ```json
 {
@@ -75,6 +109,16 @@ cat2 -o raw.bin mixed_input.txt
 }
 ```
 
+## Known limits
+
+- Detection works on the first line of each window. A wrong guess on an
+  ambiguous short final line is possible when several codepages decode it into
+  plausible letters.
+- Latin-1 input is not a candidate; its high bytes show as `.` unless the file
+  is also valid UTF-8.
+- Lines longer than the 4096 byte window keep the codepage chosen at the start
+  of the line, but the first choice is made from the first window only.
+
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+MIT, see [LICENSE](LICENSE).

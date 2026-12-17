@@ -7,8 +7,8 @@
 #include <string.h>
 #include <unistd.h>
 
-static void print_help(const char *prog) {
-    fprintf(stderr,
+static void print_help(FILE *fp, const char *prog) {
+    fprintf(fp,
         "cat2 version %s\n"
         "Usage: %s [OPTION]... [FILE]...\n"
         "Concatenate FILE(s) to standard output in auto-detected human readable form.\n"
@@ -49,7 +49,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--detect") == 0) {
             detect_only = 1;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            print_help(argv[0]);
+            print_help(stdout, argv[0]);
             return 0;
         } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
             printf("cat2 version %s\n", CAT2_VERSION);
@@ -69,7 +69,7 @@ int main(int argc, char **argv) {
             }
         } else if (argv[i][0] == '-' && strcmp(argv[i], "-") != 0) {
             fprintf(stderr, "Unknown option: %s\n", argv[i]);
-            print_help(argv[0]);
+            print_help(stderr, argv[0]);
             return 1;
         }
     }
@@ -125,6 +125,9 @@ int main(int argc, char **argv) {
                 printf("  ASCII bytes      : %zu\n", stats.ascii_bytes);
                 printf("  EBCDIC bytes     : %zu\n", stats.ebcdic_bytes);
                 printf("  UTF-8 bytes      : %zu\n", stats.utf8_bytes);
+                printf("  Double ASCII     : %zu\n", stats.double_ascii_bytes);
+                printf("  Double EBCDIC    : %zu\n", stats.double_ebcdic_bytes);
+                printf("  Invalid/Binary   : %zu\n", stats.invalid_bytes);
                 printf("  Lines processed  : %zu\n", stats.lines_processed);
             }
         } else {

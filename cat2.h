@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdio.h>
 
-#define CAT2_VERSION "2.0.0"
+#define CAT2_VERSION "2.1.0"
 
 #ifdef __cplusplus
 extern "C" {
@@ -64,7 +64,10 @@ int cat2_process_fd(int fd, const cat2_options_t *opts, cat2_detect_stats_t *sta
 /* Process a named file */
 int cat2_process_file(const char *path, const cat2_options_t *opts, cat2_detect_stats_t *stats);
 
-/* Convert in-memory buffer to dynamically allocated string buffer */
+/* Convert in-memory buffer to a dynamically allocated string buffer. The result
+   is NUL terminated and never contains a NUL byte: bytes the detected codepage
+   cannot represent become '.'. An empty input succeeds and yields an empty
+   string (non-NULL). Free the result with free(). */
 int cat2_convert_buffer(const unsigned char *src, size_t src_len,
                         unsigned char **out_buf, size_t *out_len,
                         const cat2_options_t *opts, cat2_detect_stats_t *stats);

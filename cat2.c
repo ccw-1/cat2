@@ -60,7 +60,8 @@ static size_t validate_utf8_char(const unsigned char *s, size_t max_len) {
     if (max_len == 0) return 0;
     unsigned char c = s[0];
     if (c < 0x80) {
-        return (c >= 0x20 || c == '\n' || c == '\r' || c == '\t' || c == '\a' || c == '\b' || c == '\v' || c == '\f') ? 1 : 0;
+        return (c >= 0x20 || c == '\n' || c == '\r' || c == '\t' || c == '\a' ||
+                c == '\b' || c == '\v' || c == '\f' || c == '\x1b') ? 1 : 0;
     }
     if ((c & 0xE0) == 0xC0) {
         if (max_len < 2) return 0;
@@ -83,46 +84,124 @@ static size_t validate_utf8_char(const unsigned char *s, size_t max_len) {
     return 0;
 }
 
-/* Scan UTF-8 run in raw input buffer */
-static size_t measure_utf8_run(const unsigned char *raw, size_t count, unsigned int *score_out) {
-    size_t i = 0;
-    unsigned int score = 0;
-    while (i < count) {
-        size_t ulen = validate_utf8_char(raw + i, count - i);
-        if (ulen == 0) break;
-        if (raw[i] == '\n') {
-            score += 4;
-            i += 1;
+/* One candidate decode of the front of the window.
+   len      bytes to emit: through the line break this candidate recognises, or
+            to the end of the window. This is the whole line, so the rest of it
+            keeps this codepage even when a byte is unrepresentable.
+   good     length of the readable prefix. A byte no text line normally contains
+            ends the prefix but not the line.
+   score    summed preference over that prefix.
+   cls      how far the candidate got: 2 read a clean line or all remaining
+            input, 1 ran out of window, 0 hit a byte it cannot read. */
+typedef struct {
+    size_t len;
+    size_t good;
+    unsigned int score;
+    int newline;
+    size_t truncated; /* bytes held back: an incomplete UTF-8 sequence */
+    int cls;
+} span_t;
+
+/* Length of an incomplete but so far valid UTF-8 sequence at s, 0 if none. */
+static size_t utf8_truncated_len(const unsigned char *s, size_t n) {
+    if (n == 0) return 0;
+    unsigned char c = s[0];
+    size_t need;
+    if ((c & 0xE0) == 0xC0) need = 2;
+    else if ((c & 0xF0) == 0xE0) need = 3;
+    else if ((c & 0xF8) == 0xF0) need = 4;
+    else return 0;
+    if (n >= need) return 0; /* Complete but invalid for another reason */
+    for (size_t i = 1; i < n; i++) {
+        if ((s[i] & 0xC0) != 0x80) return 0;
+    }
+    return n;
+}
+
+/* A byte that a text line does not normally contain: NUL, or a control other
+   than tab, newline, carriage return and ESC. */
+static int byte_suspect(unsigned char c) {
+    if (c == 0) return 1;
+    if (c >= 0x20) return 0;
+    if (c == '\t' || c == '\n' || c == '\r' || c == '\x1b') return 0;
+    return 1;
+}
+
+/* Measure the display span of one transformed buffer. */
+static span_t measure_table_span(const unsigned char *transformed, size_t count) {
+    span_t s = {0, 0, 0, 0, 0, 0};
+    int good_done = 0;
+    while (s.len < count) {
+        unsigned char c = transformed[s.len];
+        if (!good_done) {
+            if (byte_suspect(c)) {
+                good_done = 1;
+            } else {
+                s.good++;
+                s.score += cat2_preference[c];
+            }
+        }
+        s.len++;
+        if (c == '\n') {
+            s.newline = 1;
+            break;
+        }
+    }
+    return s;
+}
+
+/* Scan a UTF-8 run in the raw input buffer. */
+static span_t measure_utf8_run(const unsigned char *raw, size_t count) {
+    span_t s = {0, 0, 0, 0, 0, 0};
+    while (s.len < count) {
+        size_t ulen = validate_utf8_char(raw + s.len, count - s.len);
+        if (ulen == 0) {
+            s.truncated = utf8_truncated_len(raw + s.len, count - s.len);
             break;
         }
         if (ulen == 1) {
-            score += cat2_preference[raw[i]];
+            s.score += cat2_preference[raw[s.len]];
+            s.len++;
+            if (raw[s.len - 1] == '\n') {
+                s.newline = 1;
+                break;
+            }
         } else {
-            score += (unsigned int)(ulen * 4); /* High quality for valid multi-byte UTF-8 */
+            s.score += (unsigned int)(ulen * 4); /* Valid multi-byte UTF-8 */
+            s.len += ulen;
         }
-        i += ulen;
     }
-    if (score_out) *score_out = score;
-    return i;
+    s.good = s.len;
+    return s;
 }
 
-/* Measure printable span in transformed buffer */
-static size_t measure_table_span(const unsigned char *transformed, size_t count, unsigned int *score_out) {
-    size_t len = 0;
-    unsigned int score = 0;
-    while (len < count && transformed[len] != 0) {
-        unsigned char c = transformed[len];
-        score += cat2_preference[c];
-        len++;
-        if (c == '\n') break;
-    }
-    if (score_out) *score_out = score;
-    return len;
+/* Classify how far a candidate got: it either read a whole line or consumed
+   everything that was left (2), ran out of window (1), or hit a byte it cannot
+   read (0). A candidate that reads nothing has no class at all. */
+static int span_class(const span_t *s, size_t count, int eof) {
+    if (s->good == 0) return 0;
+    if (s->newline && s->good == s->len) return 2; /* clean line, ended properly */
+    if (s->good == count && eof) return 2;         /* whole remaining input */
+    if (s->good < s->len) return 0;                /* ran into an unreadable byte */
+    return 1;
+}
+
+/* The more complete candidate wins, then the one that read further down the
+   line, then one that ended on a line break, then the higher preference score,
+   then the longer body. */
+static int candidate_better(const span_t *cand, const span_t *best) {
+    if (cand->len == 0) return 0;
+    if (best->len == 0) return 1;
+    if (cand->cls != best->cls) return cand->cls > best->cls;
+    if (cand->good != best->good) return cand->good > best->good;
+    if (cand->newline != best->newline) return cand->newline > best->newline;
+    if (cand->score != best->score) return cand->score > best->score;
+    return cand->len > best->len;
 }
 
 typedef struct {
-    unsigned int offset;
-    unsigned int count;
+    size_t offset;
+    size_t count;
     unsigned char *raw;
     unsigned char *buffers[TAB_COUNT];
     unsigned char *storage;
@@ -175,20 +254,37 @@ static void slide_buffer_refill(int fd, const unsigned char *mem_src, size_t mem
         ssize_t rc = 0;
 
         if (fd >= 0) {
-            if (sb->count == 0) block(fd);
-            rc = read(fd, sb->raw + sb->count, needed);
-            if (sb->count == 0) unblock(fd);
-
-            if (rc > 0) {
-                if (raw_fd >= 0) {
-                    ssize_t wrc = write(raw_fd, sb->raw + sb->count, (size_t)rc);
-                    (void)wrc;
+            /* Fill the window in one wakeup: block for the first byte, then read
+               with the caller's O_NONBLOCK. A short window means end of input,
+               which the candidate scoring relies on. */
+            size_t got = 0;
+            int was_empty = (sb->count == 0);
+            if (was_empty) block(fd);
+            for (;;) {
+                ssize_t r = read(fd, sb->raw + sb->count + got, needed - got);
+                if (r > 0) {
+                    got += (size_t)r;
+                    if (was_empty) {
+                        unblock(fd);
+                        was_empty = 0;
+                    }
+                    if (got == needed) break;
+                    continue;
                 }
-            } else if (rc == 0) {
-                if (errno != EAGAIN) sb->eof = 1;
-            } else {
+                if (r == 0) {
+                    sb->eof = 1;
+                    break;
+                }
+                if (errno == EINTR) continue;
                 if (errno != EAGAIN && errno != EWOULDBLOCK) sb->eof = 1;
-                rc = 0;
+                break;
+            }
+            if (was_empty) unblock(fd);
+            rc = (ssize_t)got;
+
+            if (rc > 0 && raw_fd >= 0) {
+                ssize_t wrc = write(raw_fd, sb->raw + sb->count, (size_t)rc);
+                (void)wrc;
             }
         } else if (mem_src && mem_pos) {
             if (*mem_pos >= mem_len) {
@@ -217,116 +313,135 @@ static void slide_buffer_refill(int fd, const unsigned char *mem_src, size_t mem
     }
 }
 
-/* Decide the best candidate slice from buffer */
-static void select_candidate(slide_buffer_t *sb, int last_tab,
-                             int *best_tab_out, size_t *best_len_out, int *is_utf8_out) {
-    size_t max_len = 0;
-    unsigned int max_score = 0;
-    int best_tab = TAB_INVALID;
-    int is_utf8 = 0;
+/* Decide what to emit for the front of the window.
+   at_line_start is 0 while the current line is unfinished: the codepage chosen
+   for that line then stays in force, so a long line cannot switch tables in the
+   middle when the window slides. */
+static void select_candidate(slide_buffer_t *sb, int at_line_start, int last_tab,
+                             int last_is_utf8, int *best_tab_out,
+                             span_t *best_span_out, int *is_utf8_out) {
+    if (!at_line_start) {
+        if (last_is_utf8) {
+            span_t s = measure_utf8_run(sb->raw, sb->count);
+            if (sb->eof) s.truncated = 0;
+            if (s.len > 0) {
+                *best_tab_out = TAB_INVALID;
+                *best_span_out = s;
+                *is_utf8_out = 1;
+                return;
+            }
+            /* Invalid byte inside a UTF-8 line: finish the line as ASCII, which
+               replaces bytes it cannot show with '.'. */
+            span_t one = {1, 0, 0, 0, 0, 0};
+            one.newline = sb->buffers[TAB_ASCII][0] == '\n';
+            *best_tab_out = TAB_ASCII;
+            *best_span_out = one;
+            *is_utf8_out = 0;
+            return;
+        }
+        if (last_tab >= 0 && last_tab < TAB_COUNT) {
+            *best_tab_out = last_tab;
+            *best_span_out = measure_table_span(sb->buffers[last_tab], sb->count);
+            *is_utf8_out = 0;
+            return;
+        }
+    }
 
-    /* Check table conversions first (ASCII, EBCDIC, double-converted) */
+    /* Table candidates: ASCII, EBCDIC, double-converted ASCII/EBCDIC, binary */
+    span_t best = {0, 0, 0, 0, 0, 0};
+    int best_tab = -1;
     for (int t = 0; t < TAB_COUNT; t++) {
-        unsigned int sc = 0;
-        size_t len = measure_table_span(sb->buffers[t], sb->count, &sc);
-
-        int is_better = 0;
-        if (len > max_len) {
-            is_better = 1;
-        } else if (len == max_len && len > 0) {
-            if (sc > max_score) {
-                is_better = 1;
-            } else if (sc == max_score && t == last_tab) {
-                is_better = 1; /* Favor continuity */
-            }
-        }
-
-        if (is_better) {
-            max_len = len;
-            max_score = sc;
+        span_t s = measure_table_span(sb->buffers[t], sb->count);
+        s.cls = span_class(&s, sb->count, sb->eof);
+        if (candidate_better(&s, &best)) {
+            best = s;
             best_tab = t;
-            is_utf8 = 0;
         }
     }
 
-    /* Check UTF-8 directly on raw if raw contains multibyte UTF-8 characters */
-    unsigned int utf8_score = 0;
-    size_t utf8_len = measure_utf8_run(sb->raw, sb->count, &utf8_score);
-    if (utf8_len > max_len || (utf8_len == max_len && utf8_score > max_score)) {
-        /* Check if there are actual non-ASCII multi-byte bytes */
-        int has_multibyte = 0;
-        for (size_t i = 0; i < utf8_len; i++) {
-            if (sb->raw[i] >= 0x80) {
-                has_multibyte = 1;
-                break;
-            }
-        }
-        if (has_multibyte) {
-            max_len = utf8_len;
-            max_score = utf8_score;
-            best_tab = TAB_INVALID;
-            is_utf8 = 1;
+    /* UTF-8 is measured on the raw bytes and only competes when the line really
+       carries multi-byte characters. A sequence split by the window edge is held
+       back and completed after the next refill. */
+    span_t u = measure_utf8_run(sb->raw, sb->count);
+    if (sb->eof) u.truncated = 0;
+    int has_multibyte = 0;
+    for (size_t i = 0; i < u.len + u.truncated; i++) {
+        if (sb->raw[i] >= 0x80) {
+            has_multibyte = 1;
+            break;
         }
     }
+    span_t u_cmp = u;
+    u_cmp.len += u.truncated;
+    u_cmp.good += u.truncated;
+    u_cmp.score += (unsigned int)(4 * u.truncated);
+    u_cmp.cls = span_class(&u_cmp, sb->count, sb->eof);
+    if (has_multibyte && candidate_better(&u_cmp, &best)) {
+        *best_tab_out = TAB_INVALID;
+        *best_span_out = u; /* emit only complete sequences */
+        *is_utf8_out = 1;
+        return;
+    }
 
-    /* Fallback if no candidate made progress */
-    if (max_len == 0 && sb->count > 0) {
-        max_len = 1;
-        best_tab = TAB_INVALID;
-        is_utf8 = 0;
+    if (best_tab < 0) {
+        /* Safety net: always make progress */
+        *best_tab_out = TAB_INVALID;
+        *best_span_out = measure_table_span(sb->buffers[TAB_INVALID], sb->count);
+        if (best_span_out->len == 0) best_span_out->len = 1;
+        *is_utf8_out = 0;
+        return;
     }
 
     *best_tab_out = best_tab;
-    *best_len_out = max_len;
-    *is_utf8_out = is_utf8;
+    *best_span_out = best;
+    *is_utf8_out = 0;
 }
 
-/* Write formatted output chunk */
-static int write_output_chunk(const unsigned char *data, size_t len,
-                              cat2_output_mode_t mode, int out_fd,
-                              unsigned char **mem_out, size_t *mem_out_len, size_t *mem_out_cap) {
-    if (len == 0) return 0;
+static int write_all(int fd, const unsigned char *buf, size_t len) {
+    while (len > 0) {
+        ssize_t w = write(fd, buf, len);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        buf += (size_t)w;
+        len -= (size_t)w;
+    }
+    return 0;
+}
 
+static int mem_append(unsigned char **mem_out, size_t *mem_out_len, size_t *mem_out_cap,
+                      const unsigned char *src, size_t len) {
+    while (*mem_out_len + len + 1 > *mem_out_cap) {
+        size_t cap = (*mem_out_cap == 0) ? 4096 : (*mem_out_cap * 2);
+        unsigned char *p = (unsigned char*)realloc(*mem_out, cap);
+        if (!p) return -1;
+        *mem_out = p;
+        *mem_out_cap = cap;
+    }
+    memcpy(*mem_out + *mem_out_len, src, len);
+    *mem_out_len += len;
+    (*mem_out)[*mem_out_len] = 0;
+    return 0;
+}
+
+/* Emit one decoded span. Bytes the chosen table cannot represent become '.',
+   so a stray control or national byte never truncates the rest of the line. */
+static int emit_span(const unsigned char *src, size_t len, cat2_output_mode_t mode,
+                     int out_fd, unsigned char **mem_out, size_t *mem_out_len,
+                     size_t *mem_out_cap) {
     unsigned char tr[SLIDE_WIDTH];
-    const unsigned char *src = data;
-
-    if (mode == CAT2_OUT_EBCDIC) {
-        while (len > 0) {
-            size_t chunk = len < sizeof(tr) ? len : sizeof(tr);
-            for (size_t i = 0; i < chunk; i++) {
-                tr[i] = cat2_a2e[src[i]];
-            }
-            if (out_fd >= 0) {
-                if (write(out_fd, tr, chunk) < 0) return -1;
-            }
-            if (mem_out && mem_out_len && mem_out_cap) {
-                while (*mem_out_len + chunk + 1 > *mem_out_cap) {
-                    *mem_out_cap = (*mem_out_cap == 0) ? 4096 : (*mem_out_cap * 2);
-                    *mem_out = (unsigned char*)realloc(*mem_out, *mem_out_cap);
-                    if (!*mem_out) return -1;
-                }
-                memcpy(*mem_out + *mem_out_len, tr, chunk);
-                *mem_out_len += chunk;
-                (*mem_out)[*mem_out_len] = 0;
-            }
-            src += chunk;
-            len -= chunk;
+    while (len > 0) {
+        size_t chunk = len < sizeof(tr) ? len : sizeof(tr);
+        for (size_t i = 0; i < chunk; i++) {
+            unsigned char c = src[i] ? src[i] : '.';
+            tr[i] = (mode == CAT2_OUT_EBCDIC) ? cat2_a2e[c] : c;
         }
-    } else {
-        /* ASCII out */
-        if (out_fd >= 0) {
-            if (write(out_fd, src, len) < 0) return -1;
-        }
-        if (mem_out && mem_out_len && mem_out_cap) {
-            while (*mem_out_len + len + 1 > *mem_out_cap) {
-                *mem_out_cap = (*mem_out_cap == 0) ? 4096 : (*mem_out_cap * 2);
-                *mem_out = (unsigned char*)realloc(*mem_out, *mem_out_cap);
-                if (!*mem_out) return -1;
-            }
-            memcpy(*mem_out + *mem_out_len, src, len);
-            *mem_out_len += len;
-            (*mem_out)[*mem_out_len] = 0;
-        }
+        if (out_fd >= 0 && write_all(out_fd, tr, chunk) < 0) return -1;
+        if (mem_out && mem_out_len && mem_out_cap &&
+            mem_append(mem_out, mem_out_len, mem_out_cap, tr, chunk) < 0) return -1;
+        src += chunk;
+        len -= chunk;
     }
     return 0;
 }
@@ -347,63 +462,77 @@ static int process_core(int fd, const unsigned char *mem_src, size_t mem_src_len
 
     size_t mem_pos = 0;
     size_t mem_out_cap = 0;
+    int saved_flags = -1;
     if (mem_out && mem_out_len) {
         *mem_out = NULL;
         *mem_out_len = 0;
     }
 
-    if (fd >= 0) unblock(fd);
+    if (fd >= 0) {
+        /* Read with O_NONBLOCK so a slow writer cannot park us mid-window, and
+           restore the caller's flags before returning. */
+        saved_flags = fcntl(fd, F_GETFL);
+        if (saved_flags >= 0) fcntl(fd, F_SETFL, saved_flags | O_NONBLOCK);
+    }
 
     slide_buffer_refill(fd, mem_src, mem_src_len, &mem_pos, &sb, opts->raw_fd);
 
     int last_tab = -1;
+    int last_is_utf8 = 0;
+    int at_line_start = 1;
+
     while (sb.count > 0) {
         int best_tab = TAB_INVALID;
-        size_t len = 0;
+        span_t span = {0, 0, 0, 0, 0, 0};
         int is_utf8 = 0;
 
-        select_candidate(&sb, last_tab, &best_tab, &len, &is_utf8);
+        select_candidate(&sb, at_line_start, last_tab, last_is_utf8,
+                         &best_tab, &span, &is_utf8);
 
-        const unsigned char *out_bytes = NULL;
-        if (is_utf8) {
-            out_bytes = sb.raw;
-            if (stats) {
-                stats->utf8_bytes += len;
-                stats->total_bytes += len;
-            }
-        } else {
-            out_bytes = sb.buffers[best_tab];
-            if (stats) {
-                stats->total_bytes += len;
+        const unsigned char *out_bytes = is_utf8 ? sb.raw : sb.buffers[best_tab];
+        if (stats) {
+            stats->total_bytes += span.len;
+            if (is_utf8) {
+                stats->utf8_bytes += span.len;
+            } else {
                 switch (best_tab) {
-                    case TAB_ASCII: stats->ascii_bytes += len; break;
-                    case TAB_EBCDIC: stats->ebcdic_bytes += len; break;
-                    case TAB_ASCII2: stats->double_ascii_bytes += len; break;
-                    case TAB_EBCDIC2: stats->double_ebcdic_bytes += len; break;
-                    default: stats->invalid_bytes += len; break;
+                    case TAB_ASCII: stats->ascii_bytes += span.len; break;
+                    case TAB_EBCDIC: stats->ebcdic_bytes += span.len; break;
+                    case TAB_ASCII2: stats->double_ascii_bytes += span.len; break;
+                    case TAB_EBCDIC2: stats->double_ebcdic_bytes += span.len; break;
+                    default: stats->invalid_bytes += span.len; break;
                 }
             }
-        }
-
-        if (stats) {
-            for (size_t i = 0; i < len; i++) {
+            for (size_t i = 0; i < span.len; i++) {
                 if (out_bytes[i] == '\n') stats->lines_processed++;
             }
         }
 
-        if (write_output_chunk(out_bytes, len, opts->out_mode, opts->out_fd, mem_out, mem_out_len, &mem_out_cap) < 0) {
+        if (emit_span(out_bytes, span.len, opts->out_mode, opts->out_fd,
+                      mem_out, mem_out_len, &mem_out_cap) < 0) {
             slide_buffer_free(&sb);
+            if (fd >= 0 && saved_flags >= 0) fcntl(fd, F_SETFL, saved_flags);
             return -1;
         }
 
-        sb.offset = len;
-        sb.count -= len;
+        sb.offset = span.len;
+        sb.count -= span.len;
         last_tab = best_tab;
+        last_is_utf8 = is_utf8;
+        at_line_start = span.newline;
 
         slide_buffer_refill(fd, mem_src, mem_src_len, &mem_pos, &sb, opts->raw_fd);
     }
 
     slide_buffer_free(&sb);
+    if (fd >= 0 && saved_flags >= 0) fcntl(fd, F_SETFL, saved_flags);
+
+    /* An empty input is a successful conversion to an empty string, not an error. */
+    if (mem_out && mem_out_len && *mem_out == NULL) {
+        if (mem_append(mem_out, mem_out_len, &mem_out_cap, (const unsigned char*)"", 0) < 0) {
+            return -1;
+        }
+    }
 
     if (stats && stats->total_bytes > 0) {
         size_t max_b = stats->ascii_bytes;
