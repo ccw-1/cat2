@@ -239,13 +239,14 @@ const unsigned char cat2_print_ebcdic2[256] = {
     'p' , 0   , 0   , 0   , 0   , 0   , 0   , 0   
 };
 
-/* Invalid byte fallback */
+/* Invalid byte fallback. Keep the ASCII and EBCDIC line boundaries so a binary
+   prefix does not consume the text that follows it. */
 const unsigned char cat2_print_invalid[256] = {
     '.',  '.',  '.',  '.',  '.',  0,    '.',  0,    
-    0,    0,    0,    0,    0,    0,    '.',  '.',  
-    '.',  '.',  '.',  '.',  '.',  0,    0,    '.',  
-    '.',  '.',  '.',  '.',  '.',  '.',  '.',  '.',  
-    0,    0,    0,    0,    0,    0,    0,    0,    
+    0,    0,    '\n',  0,    0,    0,    '.',  '.',
+    '.',  '.',  '.',  '.',  '.',  '\n',  0,    '.',
+    '.',  '.',  '.',  '.',  '.',  '.',  '.',  '.',
+    0,    0,    0,    0,    0,    0,    '\n',  0,
     0,    0,    0,    0,    0,    0,    0,    0,    
     0,    0,    0,    0,    0,    0,    0,    0,    
     0,    0,    0,    0,    0,    0,    0,    0,    

@@ -243,6 +243,9 @@ static int json_get_string(const char *json, const char *key, char *out, size_t 
                             p += 6;
                         }
                     }
+                    /* An unpaired surrogate is not a Unicode scalar value and
+                       cannot be encoded as UTF-8. Keep the JSON valid. */
+                    if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
                     utf8_put(out, outsz, &i, cp);
                     break;
                 }
@@ -322,7 +325,9 @@ static int is_valid_utf8(const unsigned char *s, size_t n) {
             if ((s[i + k] & 0xC0) != 0x80) return 0;
         }
         if (need == 3 && c == 0xE0 && s[i + 1] < 0xA0) return 0;
+        if (need == 3 && c == 0xED && s[i + 1] >= 0xA0) return 0;
         if (need == 4 && c == 0xF0 && s[i + 1] < 0x90) return 0;
+        if (need == 4 && c == 0xF4 && s[i + 1] >= 0x90) return 0;
         i += need;
     }
     return 1;
@@ -469,6 +474,11 @@ static void handle_cat2_read(const char *id, const char *args) {
 
     if (rc < 0 || !out_text) {
         tool_result(id, "Error decoding file buffer", 1);
+        return;
+    }
+    if (memchr(out_text, 0, out_len) != NULL || !is_valid_utf8(out_text, out_len)) {
+        free(out_text);
+        tool_result(id, "Error decoding file buffer: output is not valid UTF-8", 1);
         return;
     }
 

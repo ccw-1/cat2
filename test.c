@@ -1,7 +1,13 @@
+#define _POSIX_C_SOURCE 200809L
 #include "cat2.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
 static int failures;
 
@@ -229,6 +235,222 @@ static void test_utf8_split(void) {
     free(out);
 }
 
+/* Run cat2_process_fd on a pipe whose writer delivers the supplied chunks with
+   a short pause between them, so the reader cannot rely on read coalescing. */
+static int run_chunked(const unsigned char *const chunks[], const size_t lens[],
+                       int nchunks, unsigned char **out, size_t *out_len) {
+    int in_pipe[2];
+    int out_pipe[2];
+    *out = NULL;
+    *out_len = 0;
+    if (pipe(in_pipe) < 0) return -1;
+    if (pipe(out_pipe) < 0) {
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        return -1;
+    }
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(in_pipe[0]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        struct timespec delay = {0, 20000000};
+        for (int i = 0; i < nchunks; i++) {
+            size_t off = 0;
+            while (off < lens[i]) {
+                ssize_t n = write(in_pipe[1], chunks[i] + off, lens[i] - off);
+                if (n > 0) off += (size_t)n;
+                else if (n < 0 && errno == EINTR) continue;
+                else _exit(127);
+            }
+            nanosleep(&delay, NULL);
+        }
+        close(in_pipe[1]);
+        _exit(0);
+    }
+    if (pid < 0) {
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        return -1;
+    }
+
+    close(in_pipe[1]);
+    cat2_options_t opts;
+    cat2_options_init(&opts);
+    opts.out_fd = out_pipe[1];
+    cat2_detect_stats_t stats;
+    int rc = cat2_process_fd(in_pipe[0], &opts, &stats);
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+
+    size_t cap = 4096;
+    size_t len = 0;
+    unsigned char *buf = (unsigned char*)malloc(cap);
+    if (!buf) {
+        waitpid(pid, NULL, 0);
+        return -1;
+    }
+    for (;;) {
+        if (len == cap) {
+            cap *= 2;
+            unsigned char *p = (unsigned char*)realloc(buf, cap);
+            if (!p) {
+                free(buf);
+                waitpid(pid, NULL, 0);
+                return -1;
+            }
+            buf = p;
+        }
+        ssize_t n = read(out_pipe[0], buf + len, cap - len);
+        if (n > 0) len += (size_t)n;
+        else if (n == 0) break;
+        else if (errno != EINTR) break;
+    }
+    close(out_pipe[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (rc < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        free(buf);
+        return -1;
+    }
+    *out = buf;
+    *out_len = len;
+    return 0;
+}
+
+static void test_streaming_chunked_ascii(void) {
+    const unsigned char first[] = {'@'};
+    const unsigned char second[] = "Hello, streaming world!\n";
+    const unsigned char *chunks[] = {first, second};
+    size_t lens[] = {sizeof(first), sizeof(second) - 1};
+    unsigned char *out = NULL;
+    size_t out_len = 0;
+
+    CHECK(run_chunked(chunks, lens, 2, &out, &out_len) == 0);
+    CHECK(out != NULL);
+    CHECK(out_len == sizeof(second)); /* first byte plus second chunk */
+    CHECK(memcmp(out, "@Hello, streaming world!\n", out_len) == 0);
+    free(out);
+}
+
+static void test_streaming_split_utf8(void) {
+    const unsigned char first[] = {0xC3};
+    const unsigned char second[] = {0xA9, ' ', 't', 'a', 'i', 'l', '\n'};
+    const unsigned char expected[] = {0xC3, 0xA9, ' ', 't', 'a', 'i', 'l', '\n'};
+    const unsigned char *chunks[] = {first, second};
+    size_t lens[] = {sizeof(first), sizeof(second)};
+    unsigned char *out = NULL;
+    size_t out_len = 0;
+
+    CHECK(run_chunked(chunks, lens, 2, &out, &out_len) == 0);
+    CHECK(out != NULL);
+    CHECK(out_len == sizeof(expected));
+    CHECK(memcmp(out, expected, sizeof(expected)) == 0);
+    free(out);
+}
+
+static void test_streaming_ebcdic_lf(void) {
+    const unsigned char first[] = {0xC1, 0xC2, 0xC3, 0x25};
+    const unsigned char second[] = {0xC4, 0xC5, 0xC6, 0x25};
+    const unsigned char expected[] = "ABC\nDEF\n";
+    const unsigned char *chunks[] = {first, second};
+    size_t lens[] = {sizeof(first), sizeof(second)};
+    unsigned char *out = NULL;
+    size_t out_len = 0;
+
+    CHECK(run_chunked(chunks, lens, 2, &out, &out_len) == 0);
+    CHECK(out != NULL);
+    CHECK(out_len == sizeof(expected) - 1);
+    CHECK(memcmp(out, expected, sizeof(expected) - 1) == 0);
+    free(out);
+}
+
+static void test_streaming_double_converted(void) {
+    const char plain[] = "Double conversion test: abc XYZ 0123\n";
+    const size_t n = sizeof(plain) - 1;
+    unsigned char ascii_raw[sizeof(plain) - 1];
+    unsigned char ebcdic_raw[sizeof(plain) - 1];
+    for (size_t i = 0; i < n; i++) {
+        ascii_raw[i] = cat2_a2e[cat2_a2e[(unsigned char)plain[i]]];
+        ebcdic_raw[i] = cat2_e2a[cat2_e2a[cat2_a2e[(unsigned char)plain[i]]]];
+    }
+
+    const unsigned char *chunks[] = {ascii_raw, ascii_raw + 1, ascii_raw + 6};
+    size_t lens[] = {1, 5, n - 6};
+    unsigned char *out = NULL;
+    size_t out_len = 0;
+    CHECK(run_chunked(chunks, lens, 3, &out, &out_len) == 0);
+    CHECK(out != NULL);
+    CHECK(out_len == n);
+    CHECK(memcmp(out, plain, n) == 0);
+    free(out);
+
+    chunks[0] = ebcdic_raw;
+    chunks[1] = ebcdic_raw + 1;
+    chunks[2] = ebcdic_raw + 6;
+    out = NULL;
+    out_len = 0;
+    CHECK(run_chunked(chunks, lens, 3, &out, &out_len) == 0);
+    CHECK(out != NULL);
+    CHECK(out_len == n);
+    CHECK(memcmp(out, plain, n) == 0);
+    free(out);
+}
+
+/* A binary prefix must not consume the following text or its line breaks. */
+static void test_binary_prefix_recovers_lines(void) {
+    const unsigned char in[] = {
+        0x00, 0x01, 0x02, '\n',
+        'H', 'e', 'l', 'l', 'o', '\n',
+        'W', 'o', 'r', 'l', 'd', '\n'
+    };
+    const unsigned char expected[] = "...\nHello\nWorld\n";
+    unsigned char *out = NULL;
+    size_t out_len = 0;
+    cat2_detect_stats_t stats;
+
+    CHECK(convert(in, sizeof(in), &out, &out_len, NULL, &stats) == 0);
+    CHECK(out != NULL);
+    CHECK(out_len == sizeof(expected) - 1);
+    CHECK(memcmp(out, expected, sizeof(expected) - 1) == 0);
+    CHECK(stats.lines_processed == 3);
+    free(out);
+}
+
+static void test_binary_prefix_recovers_ebcdic(void) {
+    const unsigned char in[] = {
+        0x00, 0x01, 0x02, 0x15,
+        0xC1, 0xC2, 0xC3, 0x15
+    };
+    const unsigned char expected[] = "...\nABC\n";
+    unsigned char *out = NULL;
+    size_t out_len = 0;
+
+    CHECK(convert(in, sizeof(in), &out, &out_len, NULL, NULL) == 0);
+    CHECK(out != NULL);
+    CHECK(out_len == sizeof(expected) - 1);
+    CHECK(memcmp(out, expected, sizeof(expected) - 1) == 0);
+    free(out);
+}
+
+/* Strict UTF-8 validation must keep surrogate and out-of-range encodings out
+   of the output, which MCP writes directly into JSON strings. */
+static void test_invalid_unicode_sequences(void) {
+    const unsigned char in[] = {0xC3, 0xA9, 0xED, 0xA0, 0x80};
+    const unsigned char expected[] = {0xC3, 0xA9, '.', '.', '.'};
+    unsigned char *out = NULL;
+    size_t out_len = 0;
+
+    CHECK(convert(in, sizeof(in), &out, &out_len, NULL, NULL) == 0);
+    CHECK(out != NULL);
+    CHECK(out_len == sizeof(expected));
+    CHECK(memcmp(out, expected, sizeof(expected)) == 0);
+    free(out);
+}
+
 /* Empty input is an empty conversion, not an error. */
 static void test_empty_input(void) {
     unsigned char *out = NULL;
@@ -301,6 +523,13 @@ int main(void) {
     test_ebcdic_lf();
     test_long_line();
     test_utf8_split();
+    test_streaming_chunked_ascii();
+    test_streaming_split_utf8();
+    test_streaming_ebcdic_lf();
+    test_streaming_double_converted();
+    test_binary_prefix_recovers_lines();
+    test_binary_prefix_recovers_ebcdic();
+    test_invalid_unicode_sequences();
     test_empty_input();
     test_ebcdic_output();
     test_last_line_without_newline();

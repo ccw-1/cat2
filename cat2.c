@@ -2,6 +2,7 @@
 #include "cat2.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -34,6 +35,8 @@ static inline void block(int fd) {
     int fl = fcntl(fd, F_GETFL);
     if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
 }
+
+static int write_all(int fd, const unsigned char *buf, size_t len);
 
 void cat2_options_init(cat2_options_t *opts) {
     if (!opts) return;
@@ -73,12 +76,15 @@ static size_t validate_utf8_char(const unsigned char *s, size_t max_len) {
         if (max_len < 3) return 0;
         if ((s[1] & 0xC0) != 0x80 || (s[2] & 0xC0) != 0x80) return 0;
         if (c == 0xE0 && s[1] < 0xA0) return 0; /* Overlong */
+        if (c == 0xED && s[1] >= 0xA0) return 0; /* UTF-16 surrogate */
         return 3;
     }
     if ((c & 0xF8) == 0xF0) {
+        if (c > 0xF4) return 0; /* Above U+10FFFF */
         if (max_len < 4) return 0;
         if ((s[1] & 0xC0) != 0x80 || (s[2] & 0xC0) != 0x80 || (s[3] & 0xC0) != 0x80) return 0;
         if (c == 0xF0 && s[1] < 0x90) return 0; /* Overlong */
+        if (c == 0xF4 && s[1] >= 0x90) return 0; /* Above U+10FFFF */
         return 4;
     }
     return 0;
@@ -199,6 +205,118 @@ static int candidate_better(const span_t *cand, const span_t *best) {
     return cand->len > best->len;
 }
 
+/* Incremental state used to decide when a streamed line is unambiguous enough
+   to emit. A clean complete candidate can be emitted once no same-or-higher
+   tier candidate is still active. Double-converted candidates are a lower tier
+   so ordinary ASCII and EBCDIC lines do not wait for a whole window. */
+typedef enum {
+    SCAN_ACTIVE = 0,
+    SCAN_COMPLETE,
+    SCAN_BROKEN,
+    SCAN_IGNORED
+} scan_state_t;
+
+typedef struct {
+    unsigned char tab[TAB_COUNT];
+    struct {
+        int resolved;
+        int complete;
+        int has_multibyte;
+        size_t need;
+        size_t have;
+        unsigned char seq[4];
+    } utf8;
+    size_t pos;
+} stream_scan_t;
+
+static void stream_scan_reset(stream_scan_t *sc) {
+    for (int t = 0; t < TAB_COUNT; t++) {
+        sc->tab[t] = (t == TAB_INVALID) ? SCAN_IGNORED : SCAN_ACTIVE;
+    }
+    memset(&sc->utf8, 0, sizeof(sc->utf8));
+    sc->pos = 0;
+}
+
+static void stream_scan_table_byte(stream_scan_t *sc, int t, unsigned char raw) {
+    if (sc->tab[t] != SCAN_ACTIVE) return;
+    unsigned char c = g_tables[t][raw];
+    if (byte_suspect(c)) {
+        sc->tab[t] = SCAN_BROKEN;
+    } else if (c == '\n') {
+        sc->tab[t] = SCAN_COMPLETE;
+    }
+}
+
+static void stream_scan_utf8_byte(stream_scan_t *sc, unsigned char c) {
+    size_t need;
+    if (sc->utf8.resolved) return;
+
+    if (sc->utf8.have > 0) {
+        if ((c & 0xC0) != 0x80) {
+            sc->utf8.resolved = 1;
+            return;
+        }
+        sc->utf8.seq[sc->utf8.have++] = c;
+        if (sc->utf8.have < sc->utf8.need) return;
+        if (validate_utf8_char(sc->utf8.seq, sc->utf8.need) == sc->utf8.need) {
+            sc->utf8.have = 0;
+            sc->utf8.need = 0;
+        } else {
+            sc->utf8.resolved = 1;
+        }
+        return;
+    }
+
+    if (c < 0x80) {
+        if (validate_utf8_char(&c, 1) != 1) {
+            sc->utf8.resolved = 1;
+        } else if (c == '\n') {
+            sc->utf8.resolved = 1;
+            sc->utf8.complete = sc->utf8.has_multibyte;
+        }
+        return;
+    }
+
+    /* Match utf8_truncated_len(): an incomplete sequence is active until its
+       remaining bytes arrive, even when the completed sequence will be invalid. */
+    if ((c & 0xE0) == 0xC0) need = 2;
+    else if ((c & 0xF0) == 0xE0) need = 3;
+    else if ((c & 0xF8) == 0xF0) need = 4;
+    else {
+        sc->utf8.resolved = 1;
+        return;
+    }
+    sc->utf8.seq[0] = c;
+    sc->utf8.have = 1;
+    sc->utf8.need = need;
+    sc->utf8.has_multibyte = 1;
+}
+
+static void stream_scan_byte(stream_scan_t *sc, unsigned char raw) {
+    for (int t = 0; t < TAB_INVALID; t++) {
+        stream_scan_table_byte(sc, t, raw);
+    }
+    stream_scan_utf8_byte(sc, raw);
+    sc->pos++;
+}
+
+static int stream_scan_ready(const stream_scan_t *sc) {
+    int complete1 = sc->tab[TAB_ASCII] == SCAN_COMPLETE ||
+                    sc->tab[TAB_EBCDIC] == SCAN_COMPLETE ||
+                    sc->utf8.complete;
+    int active1 = sc->tab[TAB_ASCII] == SCAN_ACTIVE ||
+                  sc->tab[TAB_EBCDIC] == SCAN_ACTIVE ||
+                  (!sc->utf8.resolved && sc->utf8.has_multibyte);
+    int complete2 = sc->tab[TAB_ASCII2] == SCAN_COMPLETE ||
+                    sc->tab[TAB_EBCDIC2] == SCAN_COMPLETE;
+    int active2 = sc->tab[TAB_ASCII2] == SCAN_ACTIVE ||
+                  sc->tab[TAB_EBCDIC2] == SCAN_ACTIVE;
+
+    if (complete1) return !active1;
+    if (complete2) return !active1 && !active2;
+    return 0;
+}
+
 typedef struct {
     size_t offset;
     size_t count;
@@ -234,82 +352,91 @@ static void slide_buffer_free(slide_buffer_t *sb) {
     }
 }
 
+static void slide_buffer_compact(slide_buffer_t *sb) {
+    if (sb->offset == 0) return;
+    if (sb->count > 0) {
+        memmove(sb->raw, sb->raw + sb->offset, sb->count);
+        for (int i = 0; i < TAB_COUNT; i++) {
+            memmove(sb->buffers[i], sb->buffers[i] + sb->offset, sb->count);
+            sb->buffers[i][sb->count] = 0;
+        }
+    }
+    sb->offset = 0;
+}
+
 static void slide_buffer_refill(int fd, const unsigned char *mem_src, size_t mem_len, size_t *mem_pos,
                                 slide_buffer_t *sb, int raw_fd) {
-    if (sb->offset > 0) {
-        if (sb->count > 0) {
-            memmove(sb->raw, sb->raw + sb->offset, sb->count);
-            for (int i = 0; i < TAB_COUNT; i++) {
-                memmove(sb->buffers[i], sb->buffers[i] + sb->offset, sb->count);
-                sb->buffers[i][sb->count] = 0;
+    slide_buffer_compact(sb);
+
+    if (sb->eof || sb->count >= sb->capacity) return;
+
+    size_t needed = sb->capacity - sb->count;
+    ssize_t rc = 0;
+
+    if (fd >= 0) {
+        /* The caller only refills when it needs more bytes to make a decision.
+           Wait for data instead of treating a short read as end of input. */
+        for (;;) {
+            block(fd);
+            ssize_t r = read(fd, sb->raw + sb->count, needed);
+            unblock(fd);
+            if (r > 0) {
+                rc = r;
+                break;
             }
-        }
-        sb->offset = 0;
-    }
-
-    if (sb->eof) return;
-
-    if (sb->count < sb->capacity) {
-        size_t needed = sb->capacity - sb->count;
-        ssize_t rc = 0;
-
-        if (fd >= 0) {
-            /* Fill the window in one wakeup: block for the first byte, then read
-               with the caller's O_NONBLOCK. A short window means end of input,
-               which the candidate scoring relies on. */
-            size_t got = 0;
-            int was_empty = (sb->count == 0);
-            if (was_empty) block(fd);
-            for (;;) {
-                ssize_t r = read(fd, sb->raw + sb->count + got, needed - got);
-                if (r > 0) {
-                    got += (size_t)r;
-                    if (was_empty) {
-                        unblock(fd);
-                        was_empty = 0;
-                    }
-                    if (got == needed) break;
-                    continue;
-                }
-                if (r == 0) {
+            if (r == 0) {
+                sb->eof = 1;
+                break;
+            }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                struct pollfd pfd;
+                pfd.fd = fd;
+                pfd.events = POLLIN;
+                pfd.revents = 0;
+                int pr;
+                do {
+                    pr = poll(&pfd, 1, -1);
+                } while (pr < 0 && errno == EINTR);
+                if (pr < 0) {
                     sb->eof = 1;
                     break;
                 }
-                if (errno == EINTR) continue;
-                if (errno != EAGAIN && errno != EWOULDBLOCK) sb->eof = 1;
-                break;
+                continue;
             }
-            if (was_empty) unblock(fd);
-            rc = (ssize_t)got;
-
-            if (rc > 0 && raw_fd >= 0) {
-                ssize_t wrc = write(raw_fd, sb->raw + sb->count, (size_t)rc);
-                (void)wrc;
-            }
-        } else if (mem_src && mem_pos) {
-            if (*mem_pos >= mem_len) {
-                sb->eof = 1;
-                return;
-            }
-            size_t avail = mem_len - *mem_pos;
-            rc = (ssize_t)(avail < needed ? avail : needed);
-            memcpy(sb->raw + sb->count, mem_src + *mem_pos, (size_t)rc);
-            *mem_pos += (size_t)rc;
-            if (*mem_pos >= mem_len) sb->eof = 1;
+            sb->eof = 1;
+            break;
         }
 
-        if (rc > 0) {
-            size_t start = sb->count;
-            size_t n = (size_t)rc;
-            for (int t = 0; t < TAB_COUNT; t++) {
-                const unsigned char *tbl = g_tables[t];
-                for (size_t k = 0; k < n; k++) {
-                    sb->buffers[t][start + k] = tbl[sb->raw[start + k]];
-                }
-                sb->buffers[t][start + n] = 0;
-            }
-            sb->count += n;
+        if (rc > 0 && raw_fd >= 0) {
+            (void)write_all(raw_fd, sb->raw + sb->count, (size_t)rc);
         }
+    } else if (mem_src && mem_pos) {
+        if (*mem_pos >= mem_len) {
+            sb->eof = 1;
+            return;
+        }
+        size_t avail = mem_len - *mem_pos;
+        rc = (ssize_t)(avail < needed ? avail : needed);
+        memcpy(sb->raw + sb->count, mem_src + *mem_pos, (size_t)rc);
+        *mem_pos += (size_t)rc;
+        if (*mem_pos >= mem_len) sb->eof = 1;
+    } else {
+        sb->eof = 1;
+        return;
+    }
+
+    if (rc > 0) {
+        size_t start = sb->count;
+        size_t n = (size_t)rc;
+        for (int t = 0; t < TAB_COUNT; t++) {
+            const unsigned char *tbl = g_tables[t];
+            for (size_t k = 0; k < n; k++) {
+                sb->buffers[t][start + k] = tbl[sb->raw[start + k]];
+            }
+            sb->buffers[t][start + n] = 0;
+        }
+        sb->count += n;
     }
 }
 
@@ -324,6 +451,14 @@ static void select_candidate(slide_buffer_t *sb, int at_line_start, int last_tab
         if (last_is_utf8) {
             span_t s = measure_utf8_run(sb->raw, sb->count);
             if (sb->eof) s.truncated = 0;
+            if (s.len == 0 && s.truncated > 0 && !sb->eof) {
+                /* The window ends in the middle of a UTF-8 sequence. Wait for
+                   the rest instead of replacing it with a dot. */
+                *best_tab_out = TAB_INVALID;
+                *best_span_out = s;
+                *is_utf8_out = 1;
+                return;
+            }
             if (s.len > 0) {
                 *best_tab_out = TAB_INVALID;
                 *best_span_out = s;
@@ -480,14 +615,57 @@ static int process_core(int fd, const unsigned char *mem_src, size_t mem_src_len
     int last_tab = -1;
     int last_is_utf8 = 0;
     int at_line_start = 1;
+    stream_scan_t scan;
+    stream_scan_reset(&scan);
 
     while (sb.count > 0) {
         int best_tab = TAB_INVALID;
         span_t span = {0, 0, 0, 0, 0, 0};
         int is_utf8 = 0;
+        size_t full_count = sb.count;
+        int full_eof = sb.eof;
+        int have_commit = 0;
 
-        select_candidate(&sb, at_line_start, last_tab, last_is_utf8,
-                         &best_tab, &span, &is_utf8);
+        if (fd >= 0 && at_line_start) {
+            while (scan.pos < sb.count) {
+                stream_scan_byte(&scan, sb.raw[scan.pos]);
+                if (stream_scan_ready(&scan)) {
+                    have_commit = 1;
+                    break;
+                }
+            }
+            if (!have_commit && !sb.eof && sb.count < sb.capacity) {
+                slide_buffer_refill(fd, mem_src, mem_src_len, &mem_pos, &sb, opts->raw_fd);
+                continue;
+            }
+        }
+
+        if (have_commit) {
+            /* Decide on the shortest prefix that was safe to emit. Bytes after
+               it belong to the next line and stay in the window. */
+            sb.count = scan.pos;
+            sb.eof = 0;
+            select_candidate(&sb, at_line_start, last_tab, last_is_utf8,
+                             &best_tab, &span, &is_utf8);
+            sb.count = full_count;
+            sb.eof = full_eof;
+        } else {
+            select_candidate(&sb, at_line_start, last_tab, last_is_utf8,
+                             &best_tab, &span, &is_utf8);
+        }
+
+        if (span.len == 0) {
+            if (!sb.eof && sb.count < sb.capacity) {
+                slide_buffer_refill(fd, mem_src, mem_src_len, &mem_pos, &sb, opts->raw_fd);
+                continue;
+            }
+            /* Safety net for a truncated final sequence: always make progress. */
+            span_t one = {1, 0, 0, 0, 0, 0};
+            best_tab = TAB_INVALID;
+            is_utf8 = 0;
+            one.newline = sb.buffers[TAB_INVALID][0] == '\n';
+            span = one;
+        }
 
         const unsigned char *out_bytes = is_utf8 ? sb.raw : sb.buffers[best_tab];
         if (stats) {
@@ -516,12 +694,17 @@ static int process_core(int fd, const unsigned char *mem_src, size_t mem_src_len
         }
 
         sb.offset = span.len;
-        sb.count -= span.len;
+        sb.count = full_count - span.len;
         last_tab = best_tab;
         last_is_utf8 = is_utf8;
         at_line_start = span.newline;
 
-        slide_buffer_refill(fd, mem_src, mem_src_len, &mem_pos, &sb, opts->raw_fd);
+        slide_buffer_compact(&sb);
+        stream_scan_reset(&scan);
+
+        if (!sb.eof && (sb.count == 0 || fd < 0)) {
+            slide_buffer_refill(fd, mem_src, mem_src_len, &mem_pos, &sb, opts->raw_fd);
+        }
     }
 
     slide_buffer_free(&sb);
